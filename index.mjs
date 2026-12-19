@@ -1,0 +1,478 @@
+/**
+ * opencode-antmaas-auth
+ * ---------------------------------------------------------------------------
+ * Ant Digital MaaS (maas.antdigital.com) as a magpie account provider.
+ *
+ * Account side (console):   https://maas.antdigital.com
+ *   - console APIs are cookie-session based: /onexapi/common/spi/userInfo,
+ *     /api/v1/user-tokens/{spaceId} (POST creates an API key),
+ *     /api/v1/coding-plan/quota, /api/v1/referral/summary, /api/v1/referral/bind
+ * Relay side (OpenAI API):  https://maas-api.antdigital.com/v1
+ *   - /models?limit=100&after_id=...  (limit max 100), /chat/completions
+ *
+ * The account entry in magpie (type oauth) keeps the web session and the
+ * relay API key in metadata. The relay key is what requests use; the web
+ * session is what usage()/quota/invite/keys use. When a key is not present the
+ * plugin creates one on first login via /api/v1/user-tokens/{spaceId}.
+ */
+
+import crypto from "node:crypto"
+
+const ID = "antmaas"
+const WEB = "https://maas.antdigital.com"
+const API = "https://maas-api.antdigital.com/v1"
+const NPM = "@ai-sdk/openai-compatible"
+const TIMEOUT = 30_000
+
+const okEnvelope = (j) => j && (j.success === true || j.errorCode === undefined || j.errorCode === null)
+const dataOf = (j) => (j && "data" in j ? j.data : j)
+
+async function web(path, { method = "GET", cookie, body, signal } = {}) {
+  const headers = { accept: "application/json", "user-agent": "Mozilla/5.0" }
+  if (cookie) headers.cookie = cookie
+  if (body !== undefined) headers["content-type"] = "application/json"
+  const res = await fetch(`${WEB}${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: signal ?? AbortSignal.timeout(TIMEOUT),
+  })
+  const text = await res.text()
+  let json = null
+  try {
+    json = text ? JSON.parse(text) : null
+  } catch {}
+  if (!res.ok || !okEnvelope(json)) {
+    const msg = json?.errorMsg || json?.message || text.slice(0, 160)
+    const err = new Error(`${res.status} ${msg}`)
+    err.status = res.status
+    throw err
+  }
+  return json
+}
+
+function userInfo(cookie) {
+  return web("/onexapi/common/spi/userInfo", { cookie })
+}
+
+async function spaces(cookie) {
+  const j = await web("/api/v1/projects", { cookie }).catch(() => null)
+  const list = Array.isArray(j?.data) ? j.data : Array.isArray(j?.list) ? j.list : Array.isArray(j) ? j : []
+  return list
+}
+
+async function buyTypes(cookie, spaceId) {
+  const j = await web(`/api/v1/user-tokens/${encodeURIComponent(spaceId)}/enabled-buy-types`, { cookie }).catch(() => null)
+  const list = Array.isArray(j?.data) ? j.data : []
+  return list.length ? list : ["BY_CREDIT"]
+}
+
+async function tokens(cookie, spaceId, type = "BY_CREDIT") {
+  const j = await web(
+    `/api/v1/user-tokens/${encodeURIComponent(spaceId)}?tokenType=${encodeURIComponent(type)}&pageNum=1&pageSize=100`,
+    { cookie },
+  ).catch(() => null)
+  return Array.isArray(j?.data?.items) ? j.data.items : Array.isArray(j?.list) ? j.list : Array.isArray(j) ? j : []
+}
+
+async function createToken(cookie, spaceId, name, type = "BY_CREDIT") {
+  // POST /api/v1/user-tokens/{spaceId} body {tokenName, tokenType, description?, useDefaultProject}
+  return web(`/api/v1/user-tokens/${encodeURIComponent(spaceId)}`, {
+    method: "POST",
+    cookie,
+    body: { tokenName: name, tokenType: type, description: "magpie", useDefaultProject: true },
+  })
+}
+
+async function creditOverview(cookie, tenantId) {
+  const j = await web(`/api/v1/tenants/${encodeURIComponent(tenantId)}/credit/plan/overview`, { cookie }).catch(() => null)
+  return j?.data ?? null
+}
+
+// The overview carries only expireDays; the packages list carries the real
+// expireTime per batch, which is what magpie's "N 积分将于 ... 过期" needs.
+async function creditPackages(cookie, tenantId) {
+  const j = await web(`/api/v1/tenants/${encodeURIComponent(tenantId)}/credit/plan/packages`, { cookie }).catch(() => null)
+  const d = j?.data ?? {}
+  return Array.isArray(d.packages) ? d.packages : Array.isArray(d) ? d : []
+}
+
+async function quota(cookie, tenantId) {
+  const out = []
+  const add = (label, w, reset) => {
+    const used = Number(w?.used ?? w?.usedAmount ?? w?.other ?? w?.totalUsed)
+    const limit = Number(w?.total ?? w?.limit ?? w?.totalLimit)
+    if (Number.isFinite(used) && Number.isFinite(limit) && limit > 0) {
+      out.push({
+        name: label,
+        used: Math.max(0, Math.min(100, (used / limit) * 100)),
+        amount: used,
+        limit,
+        ...(reset ? { resetsAt: reset } : {}),
+      })
+    }
+  }
+  const q = await web("/api/v1/coding-plan/quota", { cookie }).catch(() => null)
+  const d = dataOf(q) ?? {}
+  if (d.userHourly) add("Hourly", d.userHourly, d.userHourly.nextResetTime)
+  else if (d.hourly) add("Hourly", d.hourly, d.hourly.nextResetTime)
+  if (d.userWeekly) add("Weekly", d.userWeekly, d.userWeekly.nextResetTime)
+  else if (d.weekly) add("Weekly", d.weekly, d.weekly.nextResetTime)
+  if (d.userMonthly) add("Monthly", d.userMonthly, d.userMonthly.nextResetTime)
+  else if (d.monthly) add("Monthly", d.monthly, d.monthly.nextResetTime)
+
+  // Credit-based plans: aggregate every batch into ONE progress reading.
+  // Structured fields only: used (percent), amount (used), limit (total).
+  // magpie renders "33,514 / 50,000 积分 · 剩余 67%" from these itself; the
+  // expiry is runsOutAt/runsOut so it reads as expiration, not a reset.
+  if (tenantId) {
+    const ov = await creditOverview(cookie, tenantId)
+    const pkgs = await creditPackages(cookie, tenantId)
+    if (ov) {
+      const total = Number(ov.totalCredit)
+      const remain = Number(ov.totalRemainingCredit)
+      const consumed = Number(ov.totalConsumedCredit ?? (total - remain))
+      if (Number.isFinite(total) && total > 0) {
+        const win = {
+          name: "积分",
+          used: Math.max(0, Math.min(100, (consumed / total) * 100)),
+          // display + amount/limit + used in count form, same as the raccoon
+          // plugin's Credits window; magpie draws the share meter from these.
+          display: `${Math.round(consumed)} / ${Math.round(total)} 积分 · 剩余 ${Math.round(100 - Math.max(0, Math.min(100, (consumed / total) * 100)))}%`,
+          amount: consumed,
+          limit: total,
+          unit: "积分",
+        }        // Soonest-expiring batch: runsOutAt (RFC 3339) + runsOut (credits).
+        const live = pkgs
+          .map((p) => ({
+            at: p.expireTime ? new Date(`${p.expireTime}T23:59:00+08:00`) : null,
+            left: Number(p.remainingCredit),
+          }))
+          .filter((p) => p.at && Number.isFinite(p.at.getTime()) && p.left > 0)
+        if (live.length) {
+          live.sort((a, b) => a.at - b.at)
+          win.runsOutAt = live[0].at.toISOString()
+          win.runsOut = live[0].left
+        }
+        out.push(win)
+      }
+    }
+  }
+  if (!out.length) {
+    const q2 = await web("/sse/codeGenie/queryUsageQuota", { cookie }).catch(() => null)
+    const e = dataOf(q2) ?? {}
+    if (e.userHourly) add("Hourly", e.userHourly)
+    if (e.userWeekly) add("Weekly", e.userWeekly)
+    if (e.userMonthly) add("Monthly", e.userMonthly)
+  }
+  return out
+}
+
+function referralSummary(cookie) {
+  return web("/api/v1/referral/summary", { cookie })
+}
+function referralPrompt(cookie) {
+  return web("/api/v1/referral/prompt", { cookie })
+}
+function referralBind(cookie, code) {
+  return web("/api/v1/referral/bind", { method: "POST", cookie, body: { referralCode: code } })
+}
+
+async function relayModels(key) {
+  const out = []
+  let after = ""
+  for (let page = 0; page < 30; page++) {
+    const q = `limit=100${after ? `&after_id=${encodeURIComponent(after)}` : ""}`
+    const res = await fetch(`${API}/models?${q}`, {
+      headers: { authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(TIMEOUT),
+    })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const body = await res.json()
+    const list = Array.isArray(body?.data) ? body.data : []
+    out.push(...list)
+    const last = body?.last_id || list.at(-1)?.id
+    if (!body?.has_more || !last || last === after) break
+    after = last
+  }
+  return out
+}
+
+function rowsFrom(list) {
+  const rows = {}
+  for (const m of list) {
+    if (!m || typeof m.id !== "string") continue
+    rows[m.id] = {
+      id: m.id,
+      name: m.display_name || m.id,
+      ...(m.max_input_tokens ? { limit: { context: Number(m.max_input_tokens), ...(m.max_tokens ? { output: Number(m.max_tokens) } : {}) } } : {}),
+    }
+  }
+  return rows
+}
+
+function authMeta(auth) {
+  const m = auth?.metadata
+  return m && typeof m === "object" ? m : {}
+}
+
+function relayKey(auth) {
+  return String(authMeta(auth).apiKey || auth?.key || "").trim()
+}
+
+async function ensureProvision(session, meta, user) {
+  let key = meta.apiKey || ""
+  if (key) return key
+  const spaceList = await spaces(session)
+  const spaceId = spaceList[0]?.projectId || spaceList[0]?.id || spaceList[0]?.spaceId
+  if (!spaceId) return ""
+  const types = await buyTypes(session, spaceId)
+  const type = types.includes("BY_AMOUNT") ? "BY_AMOUNT" : types[0] || "BY_CREDIT"
+  let list = await tokens(session, spaceId, type)
+  // Prefer an existing auto-created credit token, then any usable token.
+  let found =
+    list.find((t) => t.tokenValue && /^credit-token/i.test(t.tokenName || "")) ||
+    list.find((t) => t.tokenValue && (t.status === 1 || t.status === undefined))
+  if (!found) {
+    const created = await createToken(session, spaceId, `magpie-${user?.userId || user?.id || "account"}`, type)
+    const c = dataOf(created) || {}
+    found = { tokenValue: c.tokenValue || c.secret || c.apiKey || "", tokenId: c.tokenId }
+  }
+  key = String(found?.tokenValue || found?.secret || "").trim()
+  return key
+}
+
+function parseCookieInput(raw) {
+  let s = String(raw ?? "").trim()
+  if (!s) return ""
+  // Accept a browser-copied Cookie header, "key=value; key=value", or the
+  // console localStorage JSON.
+  if (s.startsWith("{")) {
+    try {
+      const j = JSON.parse(s)
+      s = j.cookie || j.Cookie || j.session || ""
+    } catch {}
+  }
+  return String(s)
+}
+
+function probeCookie(cookie) {
+  return userInfo(cookie).then((j) => dataOf(j) || {})
+}
+
+function makeFetch(auth) {
+  return (input, init = {}) => {
+    const key = relayKey(auth)
+    const headers = new Headers(init.headers ?? {})
+    if (key) headers.set("authorization", `Bearer ${key}`)
+    return fetch(input, { ...init, headers })
+  }
+}
+
+export async function AntMaasPlugin() {
+  return {
+    config: async (cfg) => {
+      cfg ??= {}
+      cfg.provider ??= {}
+      cfg.provider[ID] ??= { name: "蚂蚁数科 MaaS", npm: NPM, api: API, website: WEB, models: {} }
+    },
+
+    auth: {
+      provider: ID,
+      methods: [
+        {
+          type: "oauth",
+          label: "一键浏览器登录（自动抓 Cookie，推荐）",
+          prompts: [],
+          async authorize() {
+            return {
+              url: "",
+              opened: true,
+              instructions:
+                "浏览器窗口会打开蚂蚁数科 MaaS 控制台。请在窗口里用支付宝扫码/手机号完成登录；" +
+                "插件会自动读取登录后的 Cookie 并创建/复用 API Key，不用手动复制 Cookie。",
+              method: "auto",
+              async callback(_code, { signal } = {}) {
+                try {
+                  const { signInWithBrowser, installProfile } = await import("./lib/maas-browser.mjs")
+                  const { cookie, profile } = await signInWithBrowser({ signal })
+                  if (!cookie) return { type: "failed", error: "浏览器登录没有拿到会话 Cookie" }
+                  const u = await probeCookie(cookie)
+                  const login =
+                    u.name || u.loginName || u.userName || u.username || u.email || u.userId || u.id || u.uid || "MaaS"
+                  const meta = {
+                    cookie,
+                    userId: u.userId ?? u.id ?? u.uid,
+                    tenantId: u.tenantId,
+                    login: String(login),
+                    session: cookie,
+                    via: "browser",
+                  }
+                  // Park the fresh profile under this account's key. A re-login
+                  // of the same account replaces that profile, so its previous
+                  // cookies never survive; other accounts keep their own.
+                  try {
+                    const key = String(meta.userId || login)
+                    meta.profile = await installProfile(profile, key)
+                  } catch {}
+                  const key = await ensureProvision(cookie, meta, u).catch(() => "")
+                  if (key) meta.apiKey = key
+                  return { type: "success", access: cookie, accountId: String(login), metadata: meta }
+                } catch (e) {
+                  return { type: "failed", error: String(e?.message ?? e).slice(0, 300) }
+                }
+              },
+            }
+          },
+        },
+        {
+          type: "oauth",
+          label: "MaaS 控制台登录（粘贴 Cookie）",
+          prompts: [
+            {
+              type: "password",
+              key: "cookie",
+              message:
+                "登录 https://maas.antdigital.com 后按 F12 → Network 复制任意 /onexapi 请求的 Cookie 头，粘贴到这里",
+              placeholder: "粘贴 Cookie 头或 localStorage JSON",
+            },
+          ],
+          async authorize(inputs) {
+            return {
+              url: "",
+              instructions: "粘贴 maas.antdigital.com 控制台的 Cookie 头，插件会读取账号、额度并创建/复用 API Key。",
+              method: "auto",
+              async callback() {
+                const cookie = parseCookieInput(inputs?.cookie)
+                if (!cookie) return { type: "failed", error: "Cookie 为空" }
+                try {
+                  const u = await probeCookie(cookie)
+                  const login =
+                    u.name || u.loginName || u.userName || u.username || u.email || u.userId || u.id || u.uid || "MaaS"
+                  const meta = { cookie, userId: u.userId ?? u.id ?? u.uid, tenantId: u.tenantId, login: String(login), session: cookie }
+                  const key = await ensureProvision(cookie, meta, u).catch(() => "")
+                  if (key) meta.apiKey = key
+                  return { type: "success", access: cookie, accountId: String(login), metadata: meta }
+                } catch (e) {
+                  return { type: "failed", error: String(e?.message ?? e).slice(0, 300) }
+                }
+              },
+            }
+          },
+        },
+        {
+          type: "oauth",
+          label: "MaaS API Key",
+          prompts: [
+            {
+              type: "password",
+              key: "key",
+              message: "MaaS API Key（控制台 → API Key）",
+              placeholder: "粘贴 API Key",
+            },
+          ],
+          async authorize(inputs) {
+            return {
+              url: "",
+              instructions: "粘贴控制台创建的 API Key，插件会校验并加载模型列表。",
+              method: "auto",
+              async callback() {
+                const key = String(inputs?.key ?? "").trim()
+                if (!key) return { type: "failed", error: "API Key 为空" }
+                try {
+                  const list = await relayModels(key)
+                  return { type: "success", access: key, accountId: "MaaS API Key", metadata: { apiKey: key, modelCount: list.length } }
+                } catch (e) {
+                  return { type: "failed", error: String(e?.message ?? e).slice(0, 300) }
+                }
+              },
+            }
+          },
+        },
+      ],
+      async refresh(auth) {
+        const meta = authMeta(auth)
+        if (meta.cookie) {
+          try {
+            await probeCookie(meta.cookie)
+            return { access: meta.cookie }
+          } catch (e) {
+            // The console session may be renewing; try this account's own
+            // browser profile (one-key browser sign-in leaves one per account).
+            if (meta.via === "browser") {
+              try {
+                const { renewWithProfile } = await import("./lib/maas-browser.mjs")
+                const fresh = await renewWithProfile({
+                  cookie: meta.cookie,
+                  accountKey: String(meta.userId || meta.login || ""),
+                })
+                if (fresh) {
+                  await probeCookie(fresh)
+                  return { access: fresh, metadata: { ...meta, cookie: fresh } }
+                }
+              } catch {}
+            }
+            throw Object.assign(new Error(String(e?.message ?? e)), { signIn: "expired" })
+          }
+        }
+        return undefined
+      },
+      async loader(getAuth) {
+        const auth = await getAuth()
+        const key = relayKey(auth)
+        if (!key) return {}
+        return {
+          baseURL: API,
+          apiKey: key,
+          fetch: makeFetch(auth),
+        }
+      },
+      async usage(getAuth) {
+        const auth = await getAuth()
+        const meta = authMeta(auth)
+        const user = meta.login || meta.userId || "MaaS"
+        if (!meta.cookie) {
+          return { user, error: "没有控制台会话（只有 API Key，无法读额度）", windows: [] }
+        }
+        try {
+          const w = await quota(meta.cookie, meta.tenantId || meta.userId)
+          const out = { user, windows: w }
+          const ref = await referralSummary(meta.cookie).catch(() => null)
+          if (ref) {
+            const inv = ref.data || ref
+            if (inv.referralCode || inv.inviteUrl) {
+              // No `used` on purpose: it's not a share of anything, so magpie
+              // draws it as text instead of giving it a progress bar.
+              out.windows.push({
+                name: "邀请码",
+                display: `${inv.referralCode || ""} · 受邀 ${inv.invitedCount ?? 0} 人 · 已赚 ${inv.earnedCredit ?? 0} 积分`,
+              })
+            }
+          }
+          return out
+        } catch (e) {
+          return { user, error: String(e?.message ?? e).slice(0, 300), windows: [] }
+        }
+      },
+    },
+
+    provider: {
+      id: ID,
+      async models(provider, { auth } = {}) {
+        const key = relayKey(auth)
+        if (!key) return provider.models
+        try {
+          const rows = rowsFrom(await relayModels(key))
+          return Object.keys(rows).length ? rows : provider.models
+        } catch {
+          return provider.models
+        }
+      },
+    },
+
+    // Exposed for tests / scripts
+    _web: { web, userInfo, spaces, tokens, createToken, quota, referralSummary, referralPrompt, referralBind, relayModels },
+  }
+}
+
+export const _internal = { ID, WEB, API, web, userInfo, spaces, tokens, createToken, quota, referralSummary, referralPrompt, referralBind, relayModels, rowsFrom, parseCookieInput, relayKey }
