@@ -27,8 +27,8 @@ const TIMEOUT = 30_000
 // expiry. Give magpie an explicit horizon so it calls auth.refresh() ahead
 // of time (magpie renews at `expires - refreshLead`); without it the session
 // dies silently overnight.
-const SESSION_MS = 20 * 60 * 60 * 1000
-const REFRESH_LEAD_MS = 2 * 60 * 60 * 1000
+const SESSION_MS = 6 * 60 * 60 * 1000
+const REFRESH_LEAD_MS = 30 * 60 * 1000
 
 const okEnvelope = (j) => j && (j.success === true || j.errorCode === undefined || j.errorCode === null)
 const dataOf = (j) => (j && "data" in j ? j.data : j)
