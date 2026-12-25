@@ -311,7 +311,8 @@ export async function AntMaasPlugin() {
 
     auth: {
       provider: ID,
-      // Renew 2h before the 20h horizon instead of waiting for a silent 403.
+      // Renew 30 minutes before the 6-hour horizon instead of waiting for a
+      // silent 403.
       refreshLead: REFRESH_LEAD_MS,
       methods: [
         {
