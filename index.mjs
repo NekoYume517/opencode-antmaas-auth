@@ -23,6 +23,12 @@ const WEB = "https://maas.antdigital.com"
 const API = "https://maas-api.antdigital.com/v1"
 const NPM = "@ai-sdk/openai-compatible"
 const TIMEOUT = 30_000
+// The console session is a rolling cookie with no readable server-side
+// expiry. Give magpie an explicit horizon so it calls auth.refresh() ahead
+// of time (magpie renews at `expires - refreshLead`); without it the session
+// dies silently overnight.
+const SESSION_MS = 6 * 60 * 60 * 1000
+const REFRESH_LEAD_MS = 30 * 60 * 1000
 
 const okEnvelope = (j) => j && (j.success === true || j.errorCode === undefined || j.errorCode === null)
 const dataOf = (j) => (j && "data" in j ? j.data : j)
@@ -84,15 +90,21 @@ async function createToken(cookie, spaceId, name, type = "BY_CREDIT") {
   })
 }
 
-async function creditOverview(cookie, tenantId) {
-  const j = await web(`/api/v1/tenants/${encodeURIComponent(tenantId)}/credit/plan/overview`, { cookie }).catch(() => null)
+async function creditOverview(cookie, tenantId, ms = TIMEOUT) {
+  const j = await web(`/api/v1/tenants/${encodeURIComponent(tenantId)}/credit/plan/overview`, {
+    cookie,
+    signal: AbortSignal.timeout(ms),
+  }).catch(() => null)
   return j?.data ?? null
 }
 
 // The overview carries only expireDays; the packages list carries the real
 // expireTime per batch, which is what magpie's "N 积分将于 ... 过期" needs.
-async function creditPackages(cookie, tenantId) {
-  const j = await web(`/api/v1/tenants/${encodeURIComponent(tenantId)}/credit/plan/packages`, { cookie }).catch(() => null)
+async function creditPackages(cookie, tenantId, ms = TIMEOUT) {
+  const j = await web(`/api/v1/tenants/${encodeURIComponent(tenantId)}/credit/plan/packages`, {
+    cookie,
+    signal: AbortSignal.timeout(ms),
+  }).catch(() => null)
   const d = j?.data ?? {}
   return Array.isArray(d.packages) ? d.packages : Array.isArray(d) ? d : []
 }
@@ -112,7 +124,13 @@ async function quota(cookie, tenantId) {
       })
     }
   }
-  const q = await web("/api/v1/coding-plan/quota", { cookie }).catch(() => null)
+  // These console reads are independent: fire them together and give each a
+  // short deadline, so one slow endpoint can't add its full 30s to the panel.
+  const [q, ov, pkgs] = await Promise.all([
+    web("/api/v1/coding-plan/quota", { cookie, signal: AbortSignal.timeout(8000) }).catch(() => null),
+    tenantId ? creditOverview(cookie, tenantId, 8000) : Promise.resolve(null),
+    tenantId ? creditPackages(cookie, tenantId, 8000) : Promise.resolve([]),
+  ])
   const d = dataOf(q) ?? {}
   if (d.userHourly) add("Hourly", d.userHourly, d.userHourly.nextResetTime)
   else if (d.hourly) add("Hourly", d.hourly, d.hourly.nextResetTime)
@@ -126,8 +144,6 @@ async function quota(cookie, tenantId) {
   // magpie renders "33,514 / 50,000 积分 · 剩余 67%" from these itself; the
   // expiry is runsOutAt/runsOut so it reads as expiration, not a reset.
   if (tenantId) {
-    const ov = await creditOverview(cookie, tenantId)
-    const pkgs = await creditPackages(cookie, tenantId)
     if (ov) {
       const total = Number(ov.totalCredit)
       const remain = Number(ov.totalRemainingCredit)
@@ -220,15 +236,13 @@ function relayKey(auth) {
   return String(authMeta(auth).apiKey || auth?.key || "").trim()
 }
 
-async function ensureProvision(session, meta, user) {
-  let key = meta.apiKey || ""
-  if (key) return key
+async function ensureProvisionOnce(session, meta, user) {
   const spaceList = await spaces(session)
   const spaceId = spaceList[0]?.projectId || spaceList[0]?.id || spaceList[0]?.spaceId
   if (!spaceId) return ""
   const types = await buyTypes(session, spaceId)
   const type = types.includes("BY_AMOUNT") ? "BY_AMOUNT" : types[0] || "BY_CREDIT"
-  let list = await tokens(session, spaceId, type)
+  const list = await tokens(session, spaceId, type)
   // Prefer an existing auto-created credit token, then any usable token.
   let found =
     list.find((t) => t.tokenValue && /^credit-token/i.test(t.tokenName || "")) ||
@@ -238,8 +252,26 @@ async function ensureProvision(session, meta, user) {
     const c = dataOf(created) || {}
     found = { tokenValue: c.tokenValue || c.secret || c.apiKey || "", tokenId: c.tokenId }
   }
-  key = String(found?.tokenValue || found?.secret || "").trim()
-  return key
+  return String(found?.tokenValue || found?.secret || "").trim()
+}
+
+async function ensureProvision(session, meta, user) {
+  if (meta.apiKey) return meta.apiKey
+  // A single network blip here would otherwise be swallowed by the caller's
+  // catch(() => ""), leaving a signed-in account with no API key. Retry once
+  // before giving up.
+  let lastErr
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const key = await ensureProvisionOnce(session, meta, user)
+      if (key) return key
+    } catch (e) {
+      lastErr = e
+    }
+    if (attempt === 0) await new Promise((r) => setTimeout(r, 800))
+  }
+  if (lastErr) throw lastErr
+  return ""
 }
 
 function parseCookieInput(raw) {
@@ -279,6 +311,8 @@ export async function AntMaasPlugin() {
 
     auth: {
       provider: ID,
+      // Renew 2h before the 20h horizon instead of waiting for a silent 403.
+      refreshLead: REFRESH_LEAD_MS,
       methods: [
         {
           type: "oauth",
@@ -317,7 +351,8 @@ export async function AntMaasPlugin() {
                   } catch {}
                   const key = await ensureProvision(cookie, meta, u).catch(() => "")
                   if (key) meta.apiKey = key
-                  return { type: "success", access: cookie, accountId: String(login), metadata: meta }
+                  else meta.provisionError = "会话已登录，但没能创建/读取 API Key，模型可能不可用；请重新登录一次"
+                  return { type: "success", access: cookie, accountId: String(login), expires: Date.now() + SESSION_MS, metadata: meta }
                 } catch (e) {
                   return { type: "failed", error: String(e?.message ?? e).slice(0, 300) }
                 }
@@ -352,7 +387,8 @@ export async function AntMaasPlugin() {
                   const meta = { cookie, userId: u.userId ?? u.id ?? u.uid, tenantId: u.tenantId, login: String(login), session: cookie }
                   const key = await ensureProvision(cookie, meta, u).catch(() => "")
                   if (key) meta.apiKey = key
-                  return { type: "success", access: cookie, accountId: String(login), metadata: meta }
+                  else meta.provisionError = "会话已登录，但没能创建/读取 API Key，模型可能不可用；请重新登录一次"
+                  return { type: "success", access: cookie, accountId: String(login), expires: Date.now() + SESSION_MS, metadata: meta }
                 } catch (e) {
                   return { type: "failed", error: String(e?.message ?? e).slice(0, 300) }
                 }
@@ -394,10 +430,28 @@ export async function AntMaasPlugin() {
         const meta = authMeta(auth)
         if (meta.cookie) {
           try {
-            await probeCookie(meta.cookie)
-            return { access: meta.cookie }
+            const u = await probeCookie(meta.cookie)
+            // If sign-in never got an API key (or it was lost), try to
+            // provision one on refresh while the console session is known
+            // good. Never let a failed retry mark the whole sign-in bad.
+            let nextMeta = meta
+            if (!meta.apiKey) {
+              try {
+                const key = await ensureProvision(meta.cookie, meta, u)
+                if (key) nextMeta = { ...meta, apiKey: key, provisionError: undefined }
+              } catch {}
+            }
+            return { ...auth, access: meta.cookie, expires: Date.now() + SESSION_MS, metadata: nextMeta }
           } catch (e) {
-            // The console session may be renewing; try this account's own
+            // Only a definite vendor refusal may be reported as
+            // signIn:"expired". magpie marks the account signed-out on that
+            // flag and stops retrying; a timeout / DNS / 5xx is a transport
+            // blip and must be rethrown plain so magpie keeps the sign-in and
+            // retries later.
+            const refused = e?.status === 403 || /verifyUserSession|10002|Forbidden/i.test(String(e?.message ?? ""))
+            if (!refused) throw e
+
+            // The console session is genuinely refused; try this account's own
             // browser profile (one-key browser sign-in leaves one per account).
             if (meta.via === "browser") {
               try {
@@ -408,7 +462,12 @@ export async function AntMaasPlugin() {
                 })
                 if (fresh) {
                   await probeCookie(fresh)
-                  return { access: fresh, metadata: { ...meta, cookie: fresh } }
+                  return {
+                    ...auth,
+                    access: fresh,
+                    expires: Date.now() + SESSION_MS,
+                    metadata: { ...meta, cookie: fresh, session: fresh },
+                  }
                 }
               } catch {}
             }
@@ -434,10 +493,28 @@ export async function AntMaasPlugin() {
         if (!meta.cookie) {
           return { user, error: "没有控制台会话（只有 API Key，无法读额度）", windows: [] }
         }
-        try {
-          const w = await quota(meta.cookie, meta.tenantId || meta.userId)
+        // quota() reads several console APIs; cap the total wait so a slow
+        // endpoint can't push the panel past magpie's own deadline
+        // ("context deadline exceeded"). Return a clear message instead of
+        // an empty card.
+        const USAGE_BUDGET_MS = 12_000
+        let budgetTimer
+        const budget = new Promise((_, reject) => {
+          budgetTimer = setTimeout(
+            () => reject(new Error("额度查询超时，请稍后刷新重试（登录与模型不受影响）")),
+            USAGE_BUDGET_MS,
+          )
+        })
+        const work = (async () => {
+          // quota and the invite summary are independent: fetch together.
+          const [w, ref] = await Promise.all([
+            quota(meta.cookie, meta.tenantId || meta.userId),
+            referralSummary(meta.cookie).catch(() => null),
+          ])
           const out = { user, windows: w }
-          const ref = await referralSummary(meta.cookie).catch(() => null)
+          // Surface a provisioning failure from sign-in instead of silently
+          // showing an empty/partial panel with no explanation.
+          if (meta.provisionError) out.error = meta.provisionError
           if (ref) {
             const inv = ref.data || ref
             if (inv.referralCode || inv.inviteUrl) {
@@ -450,8 +527,14 @@ export async function AntMaasPlugin() {
             }
           }
           return out
+        })()
+        try {
+          return await Promise.race([work, budget])
         } catch (e) {
           return { user, error: String(e?.message ?? e).slice(0, 300), windows: [] }
+        } finally {
+          clearTimeout(budgetTimer)
+          work.catch(() => {})
         }
       },
     },
