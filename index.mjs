@@ -249,7 +249,27 @@ async function provisionTarget(session) {
   if (!spaceId) return null
   const types = await buyTypes(session, spaceId)
   const type = types.includes("BY_AMOUNT") ? "BY_AMOUNT" : types[0] || "BY_CREDIT"
-  return { spaceId, type }
+  return { spaceId, tokenType: type }
+}
+
+function savedProvisionTarget(meta) {
+  const t = meta?.provisionTarget
+  const spaceId = String(t?.spaceId ?? "").trim()
+  const tokenType = String(t?.tokenType ?? "").trim()
+  return spaceId && tokenType ? { spaceId, tokenType } : null
+}
+
+function markProvisionReconcile(meta, target) {
+  // Keep the exact project/type used by the POST. Re-resolving them on a
+  // later refresh could pick another project or fall back to BY_CREDIT when
+  // enabled-buy-types fails, and then never see the key that was created.
+  meta.provisionState = "reconcile"
+  meta.provisionTarget = { spaceId: target.spaceId, tokenType: target.tokenType }
+}
+
+function clearProvisionReconcile(meta) {
+  delete meta.provisionState
+  delete meta.provisionTarget
 }
 
 function keyFromTokens(list) {
@@ -261,7 +281,7 @@ function keyFromTokens(list) {
 }
 
 async function readProvisionedKey(session, target) {
-  const list = await tokens(session, target.spaceId, target.type, PROVISION_READ_MS)
+  const list = await tokens(session, target.spaceId, target.tokenType, PROVISION_READ_MS)
   return keyFromTokens(list)
 }
 
@@ -293,17 +313,27 @@ function createOutcomeUncertain(e) {
 
 async function ensureProvision(session, meta, user) {
   if (meta.apiKey) return meta.apiKey
-  const target = await provisionTarget(session)
-  if (!target) return ""
 
   // A previous create attempt ended without a readable result. Stay in
   // read-only reconciliation across refreshes; a later GET may find the key
   // that is not visible yet, while another POST could create a duplicate.
   if (meta.provisionState === "reconcile") {
-    const found = await readProvisionedKey(session, target)
-    if (found) delete meta.provisionState
+    let saved = savedProvisionTarget(meta)
+    // Fallback for metadata written by an older version that only stored the
+    // state flag. Persist the resolved target so later refreshes stay fixed.
+    if (!saved) {
+      const resolved = await provisionTarget(session)
+      if (!resolved) return ""
+      saved = resolved
+      meta.provisionTarget = { spaceId: saved.spaceId, tokenType: saved.tokenType }
+    }
+    const found = await readProvisionedKey(session, saved)
+    if (found) clearProvisionReconcile(meta)
     return found
   }
+
+  const target = await provisionTarget(session)
+  if (!target) return ""
 
   // A failed list read is not evidence of "no key". Retry the read only, and
   // never fall through to create after a query failure.
@@ -318,14 +348,14 @@ async function ensureProvision(session, meta, user) {
 
   let created
   try {
-    created = await createToken(session, target.spaceId, `magpie-${user?.userId || user?.id || "account"}`, target.type)
+    created = await createToken(session, target.spaceId, `magpie-${user?.userId || user?.id || "account"}`, target.tokenType)
   } catch (e) {
     if (!createOutcomeUncertain(e)) throw e
-    meta.provisionState = "reconcile"
+    markProvisionReconcile(meta, target)
     try {
       const found = await reconcileProvisionedKey(session, target)
       if (found) {
-        delete meta.provisionState
+        clearProvisionReconcile(meta)
         return found
       }
     } catch {}
@@ -336,11 +366,11 @@ async function ensureProvision(session, meta, user) {
   if (key) return key
 
   // A 2xx without a usable token still may have created one server-side.
-  meta.provisionState = "reconcile"
+  markProvisionReconcile(meta, target)
   try {
     const found = await reconcileProvisionedKey(session, target)
     if (found) {
-      delete meta.provisionState
+      clearProvisionReconcile(meta)
       return found
     }
   } catch {}

@@ -146,6 +146,74 @@ test("finding1c: unresolved create stays in read-only reconciliation across refr
 })
 
 // ---------------------------------------------------------------------------
+// Finding 1d (MED): cross-refresh reconciliation must keep the original
+// spaceId/tokenType. Here BY_AMOUNT was created but still invisible during the
+// first refresh. On the next refresh the project order changes and
+// enabled-buy-types fails; the saved target must still find the key.
+// ---------------------------------------------------------------------------
+test("finding1d: cross-refresh reconcile uses the saved project and tokenType", async () => {
+  const realSetTimeout = globalThis.setTimeout
+  globalThis.setTimeout = (fn, _ms, ...args) => realSetTimeout(fn, 0, ...args)
+  try {
+    let phase = 0
+    let createPosts = 0
+    let projectCalls = 0
+    let buyTypeCalls = 0
+    const created = { tokenValue: "sk-by-amount", tokenId: "1" }
+    fetchImpl = async (url, init) => {
+      const u = String(url)
+      const method = init?.method || "GET"
+      if (u.includes("/onexapi/common/spi/userInfo")) {
+        phase++
+        return jsonRes(200, { success: true, data: { userId: "u1", loginName: "u1", tenantId: "t1" } })
+      }
+      if (u.includes("/api/v1/projects")) {
+        projectCalls++
+        // On the second refresh, project order changes.
+        return jsonRes(200, { success: true, data: phase >= 2 ? [{ projectId: "sp2" }, { projectId: "sp1" }] : [{ projectId: "sp1" }] })
+      }
+      if (u.includes("/enabled-buy-types")) {
+        buyTypeCalls++
+        // On the second refresh this query fails; old code would default to
+        // BY_CREDIT and look in the wrong place.
+        if (phase >= 2) throw new Error("buy types unavailable")
+        return jsonRes(200, { success: true, data: ["BY_AMOUNT"] })
+      }
+      if (u.includes("/api/v1/user-tokens/sp1") && method === "GET") {
+        if (phase >= 2 && u.includes("tokenType=BY_AMOUNT")) {
+          return jsonRes(200, { success: true, data: { items: [{ tokenValue: created.tokenValue, tokenName: "magpie-u1", status: 1 }] } })
+        }
+        return jsonRes(200, { success: true, data: { items: [] } })
+      }
+      if (u.includes("/api/v1/user-tokens/") && method === "GET") {
+        return jsonRes(200, { success: true, data: { items: [] } })
+      }
+      if (u.endsWith("/api/v1/user-tokens/sp1") && method === "POST") {
+        createPosts++
+        throw new Error("create response timeout")
+      }
+      return jsonRes(404, { success: false })
+    }
+    const p = await AntMaasPlugin()
+    const auth = { type: "oauth", metadata: { cookie: "authorization=old", userId: "u1", login: "u1" } }
+    const first = await p.auth.refresh(auth)
+    assert.equal(createPosts, 1, "first refresh created once")
+    assert.equal(first.metadata.provisionState, "reconcile", "uncertain state persisted")
+    assert.deepEqual(first.metadata.provisionTarget, { spaceId: "sp1", tokenType: "BY_AMOUNT" }, "original target persisted")
+
+    const second = await p.auth.refresh(first)
+    assert.equal(createPosts, 1, "second refresh did not POST")
+    assert.equal(projectCalls, 1, "second refresh did not re-resolve the project")
+    assert.equal(buyTypeCalls, 1, "second refresh did not re-resolve the token type")
+    assert.equal(second.metadata.apiKey, created.tokenValue, "found the original BY_AMOUNT key")
+    assert.equal(second.metadata.provisionState, undefined, "reconcile state cleared")
+    assert.equal(second.metadata.provisionTarget, undefined, "saved target cleared")
+  } finally {
+    globalThis.setTimeout = realSetTimeout
+  }
+})
+
+// ---------------------------------------------------------------------------
 // Finding 2 (MED): a slow invite endpoint must not discard the quota.
 // quota returns ~fast; referralSummary hangs. The panel must still show quota.
 // ---------------------------------------------------------------------------
