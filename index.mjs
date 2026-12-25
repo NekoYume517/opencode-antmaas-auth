@@ -74,10 +74,14 @@ async function buyTypes(cookie, spaceId) {
 }
 
 async function tokens(cookie, spaceId, type = "BY_CREDIT") {
+  // Unlike a best-effort read, a failure here must NOT look like "no key":
+  // ensureProvision would then POST a new key even though one may already
+  // exist (a create that timed out, or a transient list failure). Throw on
+  // failure so the caller can tell "query failed" from "genuinely empty".
   const j = await web(
     `/api/v1/user-tokens/${encodeURIComponent(spaceId)}?tokenType=${encodeURIComponent(type)}&pageNum=1&pageSize=100`,
     { cookie },
-  ).catch(() => null)
+  )
   return Array.isArray(j?.data?.items) ? j.data.items : Array.isArray(j?.list) ? j.list : Array.isArray(j) ? j : []
 }
 
@@ -242,6 +246,8 @@ async function ensureProvisionOnce(session, meta, user) {
   if (!spaceId) return ""
   const types = await buyTypes(session, spaceId)
   const type = types.includes("BY_AMOUNT") ? "BY_AMOUNT" : types[0] || "BY_CREDIT"
+  // tokens() throws on a query failure (not "empty"), so reaching here means
+  // the list was actually read.
   const list = await tokens(session, spaceId, type)
   // Prefer an existing auto-created credit token, then any usable token.
   let found =
@@ -259,7 +265,9 @@ async function ensureProvision(session, meta, user) {
   if (meta.apiKey) return meta.apiKey
   // A single network blip here would otherwise be swallowed by the caller's
   // catch(() => ""), leaving a signed-in account with no API key. Retry once
-  // before giving up.
+  // before giving up — but before each retry, re-read the key list so a create
+  // that actually succeeded (its response merely timed out) is found instead
+  // of POSTing a second key.
   let lastErr
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -267,8 +275,16 @@ async function ensureProvision(session, meta, user) {
       if (key) return key
     } catch (e) {
       lastErr = e
+      // If the previous attempt may have created a key (create POST failed or
+      // the list read failed), look again before the next attempt creates one.
+      if (attempt === 0) {
+        try {
+          const again = await ensureProvisionOnce(session, meta, user)
+          if (again) return again
+        } catch {}
+        await new Promise((r) => setTimeout(r, 800))
+      }
     }
-    if (attempt === 0) await new Promise((r) => setTimeout(r, 800))
   }
   if (lastErr) throw lastErr
   return ""
@@ -455,22 +471,45 @@ export async function AntMaasPlugin() {
             // The console session is genuinely refused; try this account's own
             // browser profile (one-key browser sign-in leaves one per account).
             if (meta.via === "browser") {
-              try {
-                const { renewWithProfile } = await import("./lib/maas-browser.mjs")
-                const fresh = await renewWithProfile({
-                  cookie: meta.cookie,
-                  accountKey: String(meta.userId || meta.login || ""),
-                })
-                if (fresh) {
-                  await probeCookie(fresh)
-                  return {
-                    ...auth,
-                    access: fresh,
-                    expires: Date.now() + SESSION_MS,
-                    metadata: { ...meta, cookie: fresh, session: fresh },
-                  }
+              // Renewal + verification, kept separate from the outer catch so a
+              // verification transport blip is not mistaken for a refusal.
+              const renewed = await (async () => {
+                let fresh
+                try {
+                  const { renewWithProfile } = await import("./lib/maas-browser.mjs")
+                  fresh = await renewWithProfile({
+                    cookie: meta.cookie,
+                    accountKey: String(meta.userId || meta.login || ""),
+                  })
+                } catch {
+                  return null // browser mechanics failed; fall through to expired
                 }
-              } catch {}
+                if (!fresh) return null
+                // Verify the fresh cookie. Only a vendor refusal (403) means
+                // expired; a timeout / DNS / 5xx while checking is a transport
+                // blip and must be rethrown plain so magpie keeps the renewed
+                // sign-in and retries.
+                try {
+                  await probeCookie(fresh)
+                } catch (ve) {
+                  const vRefused =
+                    ve?.status === 403 || /verifyUserSession|10002|Forbidden/i.test(String(ve?.message ?? ""))
+                  if (!vRefused) throw ve
+                  return null // fresh cookie itself refused -> expired
+                }
+                return fresh
+              })().catch((ve) => {
+                // A verification transport error escapes here; rethrow it plain.
+                throw ve
+              })
+              if (renewed) {
+                return {
+                  ...auth,
+                  access: renewed,
+                  expires: Date.now() + SESSION_MS,
+                  metadata: { ...meta, cookie: renewed, session: renewed },
+                }
+              }
             }
             throw Object.assign(new Error(String(e?.message ?? e)), { signIn: "expired" })
           }
@@ -507,11 +546,16 @@ export async function AntMaasPlugin() {
           )
         })
         const work = (async () => {
-          // quota and the invite summary are independent: fetch together.
-          const [w, ref] = await Promise.all([
-            quota(meta.cookie, meta.tenantId || meta.userId),
+          // quota and the invite summary are independent. The invite summary is
+          // optional (a single extra line), so give it its own short deadline:
+          // a slow/hanging invite endpoint must never discard the quota that
+          // already came back. Only the quota read counts against the budget.
+          const refP = Promise.race([
             referralSummary(meta.cookie).catch(() => null),
+            new Promise((r) => setTimeout(() => r(null), 3000)),
           ])
+          const w = await quota(meta.cookie, meta.tenantId || meta.userId)
+          const ref = await refP
           const out = { user, windows: w }
           // Surface a provisioning failure from sign-in instead of silently
           // showing an empty/partial panel with no explanation.
