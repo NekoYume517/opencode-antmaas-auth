@@ -73,14 +73,14 @@ async function buyTypes(cookie, spaceId) {
   return list.length ? list : ["BY_CREDIT"]
 }
 
-async function tokens(cookie, spaceId, type = "BY_CREDIT") {
+async function tokens(cookie, spaceId, type = "BY_CREDIT", ms = TIMEOUT) {
   // Unlike a best-effort read, a failure here must NOT look like "no key":
   // ensureProvision would then POST a new key even though one may already
   // exist (a create that timed out, or a transient list failure). Throw on
   // failure so the caller can tell "query failed" from "genuinely empty".
   const j = await web(
     `/api/v1/user-tokens/${encodeURIComponent(spaceId)}?tokenType=${encodeURIComponent(type)}&pageNum=1&pageSize=100`,
-    { cookie },
+    { cookie, signal: AbortSignal.timeout(ms) },
   )
   return Array.isArray(j?.data?.items) ? j.data.items : Array.isArray(j?.list) ? j.list : Array.isArray(j) ? j : []
 }
@@ -240,54 +240,111 @@ function relayKey(auth) {
   return String(authMeta(auth).apiKey || auth?.key || "").trim()
 }
 
-async function ensureProvisionOnce(session, meta, user) {
+const PROVISION_RECONCILE_DELAYS_MS = [800, 1600, 3200]
+const PROVISION_READ_MS = 8000
+
+async function provisionTarget(session) {
   const spaceList = await spaces(session)
   const spaceId = spaceList[0]?.projectId || spaceList[0]?.id || spaceList[0]?.spaceId
-  if (!spaceId) return ""
+  if (!spaceId) return null
   const types = await buyTypes(session, spaceId)
   const type = types.includes("BY_AMOUNT") ? "BY_AMOUNT" : types[0] || "BY_CREDIT"
-  // tokens() throws on a query failure (not "empty"), so reaching here means
-  // the list was actually read.
-  const list = await tokens(session, spaceId, type)
+  return { spaceId, type }
+}
+
+function keyFromTokens(list) {
   // Prefer an existing auto-created credit token, then any usable token.
-  let found =
+  const found =
     list.find((t) => t.tokenValue && /^credit-token/i.test(t.tokenName || "")) ||
     list.find((t) => t.tokenValue && (t.status === 1 || t.status === undefined))
-  if (!found) {
-    const created = await createToken(session, spaceId, `magpie-${user?.userId || user?.id || "account"}`, type)
-    const c = dataOf(created) || {}
-    found = { tokenValue: c.tokenValue || c.secret || c.apiKey || "", tokenId: c.tokenId }
-  }
   return String(found?.tokenValue || found?.secret || "").trim()
 }
 
-async function ensureProvision(session, meta, user) {
-  if (meta.apiKey) return meta.apiKey
-  // A single network blip here would otherwise be swallowed by the caller's
-  // catch(() => ""), leaving a signed-in account with no API key. Retry once
-  // before giving up — but before each retry, re-read the key list so a create
-  // that actually succeeded (its response merely timed out) is found instead
-  // of POSTing a second key.
+async function readProvisionedKey(session, target) {
+  const list = await tokens(session, target.spaceId, target.type, PROVISION_READ_MS)
+  return keyFromTokens(list)
+}
+
+// A create whose result we could not read may still have committed. In that
+// case only GET the same project/tokenType, waiting for the server's key list
+// to catch up. Never POST again while the outcome is unknown.
+async function reconcileProvisionedKey(session, target) {
   let lastErr
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (const delay of PROVISION_RECONCILE_DELAYS_MS) {
+    await new Promise((r) => setTimeout(r, delay))
     try {
-      const key = await ensureProvisionOnce(session, meta, user)
+      const key = await readProvisionedKey(session, target)
       if (key) return key
+      lastErr = undefined
     } catch (e) {
       lastErr = e
-      // If the previous attempt may have created a key (create POST failed or
-      // the list read failed), look again before the next attempt creates one.
-      if (attempt === 0) {
-        try {
-          const again = await ensureProvisionOnce(session, meta, user)
-          if (again) return again
-        } catch {}
-        await new Promise((r) => setTimeout(r, 800))
-      }
     }
   }
   if (lastErr) throw lastErr
   return ""
+}
+
+function createOutcomeUncertain(e) {
+  const status = Number(e?.status)
+  // 4xx is a definite rejection (except 408/409, which need reconciliation).
+  // Transport failures, malformed 2xx bodies and 5xx may have committed.
+  return !(status >= 400 && status < 500 && status !== 408 && status !== 409)
+}
+
+async function ensureProvision(session, meta, user) {
+  if (meta.apiKey) return meta.apiKey
+  const target = await provisionTarget(session)
+  if (!target) return ""
+
+  // A previous create attempt ended without a readable result. Stay in
+  // read-only reconciliation across refreshes; a later GET may find the key
+  // that is not visible yet, while another POST could create a duplicate.
+  if (meta.provisionState === "reconcile") {
+    const found = await readProvisionedKey(session, target)
+    if (found) delete meta.provisionState
+    return found
+  }
+
+  // A failed list read is not evidence of "no key". Retry the read only, and
+  // never fall through to create after a query failure.
+  let current
+  try {
+    current = await readProvisionedKey(session, target)
+  } catch {
+    await new Promise((r) => setTimeout(r, 800))
+    current = await readProvisionedKey(session, target)
+  }
+  if (current) return current
+
+  let created
+  try {
+    created = await createToken(session, target.spaceId, `magpie-${user?.userId || user?.id || "account"}`, target.type)
+  } catch (e) {
+    if (!createOutcomeUncertain(e)) throw e
+    meta.provisionState = "reconcile"
+    try {
+      const found = await reconcileProvisionedKey(session, target)
+      if (found) {
+        delete meta.provisionState
+        return found
+      }
+    } catch {}
+    throw e
+  }
+  const c = dataOf(created) || {}
+  const key = String(c.tokenValue || c.secret || c.apiKey || "").trim()
+  if (key) return key
+
+  // A 2xx without a usable token still may have created one server-side.
+  meta.provisionState = "reconcile"
+  try {
+    const found = await reconcileProvisionedKey(session, target)
+    if (found) {
+      delete meta.provisionState
+      return found
+    }
+  } catch {}
+  throw new Error("API Key 创建响应缺少 tokenValue，等待服务端对账")
 }
 
 function parseCookieInput(raw) {
