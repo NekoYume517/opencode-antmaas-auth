@@ -22,8 +22,8 @@ const test = (name, fn) => tests.push({ name, fn })
 // ---------------------------------------------------------------------------
 // Finding 1 (HIGH): create must not be retried into a duplicate key.
 // Scenario: first create POST succeeds server-side but its response times out;
-// the follow-up list read also fails once. The fix re-reads the list before a
-// second create, so only ONE create POST is issued.
+// the follow-up list read also fails once. Reconciliation stays read-only, so
+// only ONE create POST is issued.
 // ---------------------------------------------------------------------------
 test("finding1: create timed out + list blip does not POST a second key", async () => {
   let createPosts = 0
@@ -54,6 +54,95 @@ test("finding1: create timed out + list blip does not POST a second key", async 
   const out = await (await AntMaasPlugin()).auth.refresh(auth)
   assert.equal(createPosts, 1, `create POSTed exactly once, got ${createPosts}`)
   assert.equal(out.metadata.apiKey, created.tokenValue, "found the created key on re-read")
+})
+
+// ---------------------------------------------------------------------------
+// Finding 1b (HIGH): a create that committed but is not visible yet must be
+// reconciled read-only after the 800ms wait, not retried immediately. The fake
+// clock advances on setTimeout so the stub can model the 500ms list lag.
+// ---------------------------------------------------------------------------
+test("finding1b: delayed list visibility waits, requeries and does not POST again", async () => {
+  const realSetTimeout = globalThis.setTimeout
+  let clock = 0
+  const waits = []
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    waits.push(ms)
+    clock += ms
+    return realSetTimeout(fn, 0, ...args)
+  }
+  try {
+    let createPosts = 0
+    let listCalls = 0
+    const created = { tokenValue: "sk-visible-at-500ms", tokenId: "1" }
+    fetchImpl = async (url, init) => {
+      const u = String(url)
+      const method = init?.method || "GET"
+      if (u.includes("/onexapi/common/spi/userInfo")) return jsonRes(200, { success: true, data: { userId: "u1", loginName: "u1", tenantId: "t1" } })
+      if (u.includes("/api/v1/projects")) return jsonRes(200, { success: true, data: [{ projectId: "sp1" }] })
+      if (u.includes("/enabled-buy-types")) return jsonRes(200, { success: true, data: ["BY_CREDIT"] })
+      if (u.includes("/api/v1/user-tokens/sp1") && method === "GET") {
+        listCalls++
+        // Server created the key at t=0, but its list is empty until 500ms.
+        return jsonRes(200, { success: true, data: { items: clock < 500 ? [] : [{ tokenValue: created.tokenValue, tokenName: "magpie-u1", status: 1 }] } })
+      }
+      if (u.endsWith("/api/v1/user-tokens/sp1") && method === "POST") {
+        createPosts++
+        throw new Error("create response timeout")
+      }
+      return jsonRes(404, { success: false })
+    }
+    const auth = { type: "oauth", metadata: { cookie: "authorization=old", userId: "u1", login: "u1" } }
+    const out = await (await AntMaasPlugin()).auth.refresh(auth)
+    assert.equal(createPosts, 1, `create POSTed exactly once, got ${createPosts}`)
+    assert.equal(listCalls, 2, `one initial read + one reconcile read, got ${listCalls}`)
+    assert.equal(out.metadata.apiKey, created.tokenValue, "found the key after it became visible")
+    assert.equal(waits[0], 800, `first reconciliation waits 800ms, got ${waits.join(",")}`)
+  } finally {
+    globalThis.setTimeout = realSetTimeout
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Finding 1c (HIGH): if reconciliation cannot find the key, the uncertain
+// state persists; a later refresh only reads and never creates another key.
+// ---------------------------------------------------------------------------
+test("finding1c: unresolved create stays in read-only reconciliation across refreshes", async () => {
+  const realSetTimeout = globalThis.setTimeout
+  globalThis.setTimeout = (fn, _ms, ...args) => realSetTimeout(fn, 0, ...args)
+  try {
+    let createPosts = 0
+    let listCalls = 0
+    fetchImpl = async (url, init) => {
+      const u = String(url)
+      const method = init?.method || "GET"
+      if (u.includes("/onexapi/common/spi/userInfo")) return jsonRes(200, { success: true, data: { userId: "u1", loginName: "u1", tenantId: "t1" } })
+      if (u.includes("/api/v1/projects")) return jsonRes(200, { success: true, data: [{ projectId: "sp1" }] })
+      if (u.includes("/enabled-buy-types")) return jsonRes(200, { success: true, data: ["BY_CREDIT"] })
+      if (u.includes("/api/v1/user-tokens/sp1") && method === "GET") {
+        listCalls++
+        return jsonRes(200, { success: true, data: { items: [] } })
+      }
+      if (u.endsWith("/api/v1/user-tokens/sp1") && method === "POST") {
+        createPosts++
+        throw new Error("create response timeout")
+      }
+      return jsonRes(404, { success: false })
+    }
+    const p = await AntMaasPlugin()
+    const auth = { type: "oauth", metadata: { cookie: "authorization=old", userId: "u1", login: "u1" } }
+    const first = await p.auth.refresh(auth)
+    assert.equal(createPosts, 1, "one create attempt")
+    assert.equal(first.metadata.provisionState, "reconcile", "uncertain state persisted")
+    assert.equal(first.metadata.apiKey, undefined, "no key confirmed yet")
+    assert.equal(listCalls, 4, "initial read + three read-only reconcile polls")
+
+    const second = await p.auth.refresh(first)
+    assert.equal(createPosts, 1, "later refresh never POSTs another key")
+    assert.equal(second.metadata.provisionState, "reconcile", "still waiting for reconciliation")
+    assert.equal(listCalls, 5, "later refresh did one read")
+  } finally {
+    globalThis.setTimeout = realSetTimeout
+  }
 })
 
 // ---------------------------------------------------------------------------
